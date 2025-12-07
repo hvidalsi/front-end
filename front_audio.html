@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>Cliente de Voz — AG-UI</title>
+
+  <!-- TailwindCSS CDN (profesional, limpio, moderno) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <style>
+    #log { white-space: pre-wrap; }
+  </style>
+</head>
+
+<body class="bg-gray-100 text-gray-900 font-sans">
+
+  <div class="max-w-3xl mx-auto my-10 p-6 bg-white shadow-xl rounded-2xl">
+    <h2 class="text-2xl font-bold mb-6 text-blue-700">🎧 Cliente de Voz — AG-UI</h2>
+
+    <!-- THREAD -->
+    <div class="mb-6 p-4 bg-gray-50 border rounded-xl">
+      <label class="font-semibold">Thread ID</label>
+      <div class="flex items-center gap-3 mt-2">
+        <input id="threadId" value="thread-1"
+               class="flex-1 px-3 py-2 border rounded-lg">
+        <button id="btnStartStream"
+                class="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50">
+          Iniciar stream
+        </button>
+        <button id="btnStopStream" disabled
+                class="px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg disabled:opacity-50">
+          Detener
+        </button>
+      </div>
+    </div>
+
+    <!-- GRABACION -->
+    <div class="mb-6 p-4 bg-gray-50 border rounded-xl">
+      <p class="font-semibold mb-3">🎙️ Grabación de audio</p>
+
+      <div class="flex items-center gap-3">
+        <button id="btnRecord" disabled
+                class="px-4 py-2 bg-green-600 hover:bg-green-700 text-white rounded-lg disabled:opacity-50">
+          Iniciar (20s)
+        </button>
+
+        <button id="btnStopRecord" disabled
+                class="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg disabled:opacity-50">
+          Detener
+        </button>
+
+        <span id="recordStatus" class="text-sm text-gray-500"></span>
+      </div>
+    </div>
+
+    <!-- TRANSCRIPCION -->
+    <div class="mb-6 p-4 bg-gray-50 border rounded-xl">
+      <p class="font-semibold">📝 Transcripción</p>
+      <div id="transcript" class="text-gray-600 mt-2">—</div>
+    </div>
+
+    <!-- AUDIO -->
+    <div class="mb-6 p-4 bg-gray-50 border rounded-xl">
+      <p class="font-semibold">🔊 Reproducción de audio del agente</p>
+      <audio id="player" controls class="mt-2 w-full"></audio>
+    </div>
+
+    <!-- LOG -->
+    <div class="mb-6 p-4 bg-gray-900 text-gray-100 border rounded-xl h-56 overflow-auto">
+      <p class="font-semibold mb-2 text-gray-300">📜 Log</p>
+      <div id="log" class="text-sm"></div>
+    </div>
+
+    <!-- <p class="text-center text-sm text-gray-500">
+      Interfaz cliente para agentes AG-UI — Mejorada con TailwindCSS
+    </p> -->
+  </div>
+
+<script>
+/*
+  Configuración (ajusta si tus endpoints usan otros puertos/domains)
+*/
+const AG_UI_URL = "http://localhost:8080/api/start/chat/stream"; // POST SSE (Accept: text/event-stream)
+
+/* Estado local */
+let mediaRecorder = null;
+let recordedChunks = [];
+let sseAbortController = null;
+let currentResume = null;   // { run_id, message_id } cuando hay interrupcion
+let streaming = false;
+// Adicionar Colas para la reproduccion de los audios
+let audioQueue = [];
+let isPlaying = false;
+let threadId = null;
+
+
+/* UI refs */
+const btnRecord = document.getElementById("btnRecord");
+const btnStopRecord = document.getElementById("btnStopRecord");
+const recordStatus = document.getElementById("recordStatus");
+const transcriptDiv = document.getElementById("transcript");
+const logDiv = document.getElementById("log");
+const player = document.getElementById("player");
+const btnStartStream = document.getElementById("btnStartStream");
+const btnStopStream = document.getElementById("btnStopStream");
+const threadIdInput = document.getElementById("threadId");
+
+btnRecord.disabled = true;
+
+
+function log(msg) {
+  const ts = new Date().toLocaleTimeString();
+  logDiv.textContent += `[${ts}] ${msg}\n`;
+  logDiv.scrollTop = logDiv.scrollHeight;
+}
+
+/* -------- Grabación de audio (MediaRecorder) -------- */
+async function ensureMic() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error("API getUserMedia no disponible en este navegador.");
+  }
+  return await navigator.mediaDevices.getUserMedia({ audio: true });
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(reader.result.split(",")[1]);  
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+
+btnRecord.addEventListener("click", async () => {
+  try {
+    const stream = await ensureMic();
+    recordedChunks = [];
+    mediaRecorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
+    mediaRecorder.ondataavailable = e => { if (e.data.size) recordedChunks.push(e.data); };
+    mediaRecorder.onstop = async () => {
+      const blob = new Blob(recordedChunks, { type: "audio/webm" });
+      recordStatus.textContent = "Enviando audio...";
+      // Convertimos a base64
+      const audio_base64 = await blobToBase64(blob);
+      const input_audio = {
+        audio_base64,
+        mime_type: "audio/webm"
+      };
+      await startAgentStream(input_audio);
+      recordStatus.textContent = "Audio enviado.";
+    };
+    mediaRecorder.start();
+    btnRecord.disabled = true;
+    btnStopRecord.disabled = false;
+    recordStatus.textContent = "Grabando... (presiona Detener o espera 20s)";
+    // autocortar a 20s
+    setTimeout(() => { if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop(); }, 20000);
+  } catch (err) {
+    alert("No se pudo acceder al micrófono: " + err.message);
+  }
+});
+
+btnStopRecord.addEventListener("click", () => {
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    mediaRecorder.stop();
+  }
+  btnRecord.disabled = false;
+  btnStopRecord.disabled = true;
+});
+
+
+async function speakAudio(audio_data) {
+  audioQueue.push(audio_data);
+  processQueue();
+}
+
+async function processQueue() {
+  if (isPlaying) return;         // ya hay audio sonando
+  if (audioQueue.length === 0) return;   // no hay nada para reproducir
+
+  isPlaying = true;
+  const audio_data = audioQueue.shift();     // saca el primer elemento en la cola
+  const { audio_base64, mime_type } = audio_data;
+  const audioBytes = Uint8Array.from(atob(audio_base64), c => c.charCodeAt(0));
+  const blob = new Blob([audioBytes], { type: mime_type });
+   // Crear URL para el audio y reproducir
+  const url = URL.createObjectURL(blob);
+  player.src = url;
+  await player.play();
+  // Cuando termine, reproducimos el siguiente
+  player.onended = () => {
+    isPlaying = false;
+    processQueue();
+  };
+
+}
+
+/* -------- SSE parser simple para response.body stream --------
+   No usamos EventSource porque necesitamos POST con body.
+*/
+async function streamSSEResponse(response, onEvent) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buf = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let parts = buf.split("\n\n");
+    buf = parts.pop(); // remaining partial
+    for (const part of parts) {
+      // each part may contain several lines, we only consider lines starting with "data:"
+      const lines = part.split("\n").map(l => l.trim()).filter(Boolean);
+      console.log(`lines: ${lines}`)
+      for (const line of lines) {
+        if (line.startsWith("data:")) {
+          const payload = line.slice(5).trim();
+          try {
+            const obj = JSON.parse(payload);
+            onEvent(obj);
+          } catch (e) {
+            log("Error parseando evento SSE JSON: " + e.message);
+          }
+        }
+      }
+    }
+  }
+}
+
+/* -------- Iniciar stream hacia AG-UI (POST + read SSE) -------- */
+async function startAgentStream(input_audio, resume = null) {
+  // si hay un stream previo, abortarlo
+  if (sseAbortController) {
+    sseAbortController.abort();
+    sseAbortController = null;
+  }
+  sseAbortController = new AbortController();
+  // const threadId = document.getElementById("threadId").value || ("thread-" + Math.random().toString(36).slice(2,9));
+  const payload = { audio: input_audio, thread_id: threadId, resume: currentResume };
+
+//   log("Enviando al agente: " + JSON.stringify(payload));
+  streaming = true;
+  btnStartStream.disabled = true;
+  btnStopStream.disabled = false;
+
+  try {
+    const resp = await fetch(AG_UI_URL, {
+      method: "POST",
+      headers: { "Accept": "text/event-stream", "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: sseAbortController.signal
+    });
+    if (!resp.ok) {
+      log("Error al conectar con AG-UI: " + await resp.text());
+      streaming = false;
+      btnStartStream.disabled = false;
+      btnStopStream.disabled = true;
+      return;
+    }
+
+    await streamSSEResponse(resp, async (evt) => {
+      // evt es un objeto JSON que viene como evento de ag-ui
+      log("Evento: " + JSON.stringify(evt));
+      const type = evt.type || evt.name || null;
+
+      // Mensajes de texto del asistente
+      if (type === "TEXT_MESSAGE_CONTENT") {
+        const text = evt.delta || evt.content || evt.message || "";
+        // mostrar y reproducir
+        transcriptDiv.textContent = text;
+        
+      }
+
+      // Resultado de tool
+      else if (type === "TOOL_CALL_RESULT" || type === "TOOL_RESULT") {
+        const text = evt.content || evt.delta || "";
+        transcriptDiv.textContent = text;
+      }
+
+      // Interrupción: aquí devolvemos el run_id y message_id en value
+      else if (type === "CUSTOM" && evt.name === "RUN_INTERRUPTED_EVENT") {
+        const val = evt.value || {};
+        currentResume = { run_id: val.run_id || val.runId || val.run, message_id: val.message_id || val.messageId || val.message_id };
+        // stop stream (server espera resume). We keep streaming open until server ends; but client should stop reading in many cases.
+        // We'll abort to allow client action and subsequent resume call.
+        if (sseAbortController) {
+          sseAbortController.abort();
+          sseAbortController = null;
+        }
+      }
+
+      else if (type === "CUSTOM" && evt.name === "AUDIO_MESSAGE_CONTENT") {
+        const val = evt.value || {};
+        // En caso de respuesta normal se anula el currentResume
+        currentResume = null;
+        await speakAudio(val);
+        
+      }
+
+      // Errores o finalización
+      else if (type === "RUN_ERROR") {
+        log("Run error: " + (evt.message || JSON.stringify(evt)));
+      } else if (type === "RUN_FINISHED") {
+        log("Run finished");
+        streaming = false;
+        // btnStartStream.disabled = false;
+        // btnStopStream.disabled = true;
+        // interruptControls.style.display = "none";
+      }
+    });
+
+  } catch (err) {
+    if (err.name === "AbortError") {
+      log("Stream abortado (esperando resume si hubo interrupción).");
+    } else {
+      log("Error en stream: " + err.message);
+    }
+  } finally {
+    streaming = false;
+  }
+}
+
+/* -------- UI: start / stop stream buttons -------- */
+btnStartStream.addEventListener("click", () => {
+  // start empty stream (or you can call with an initial text)
+  threadId = document.getElementById("threadId").value || ("thread-" + Math.random().toString(36).slice(2,9));
+  btnRecord.disabled = false;
+  btnStartStream.disabled = true;
+  btnStopStream.disabled = false;
+  // await startAgentStream("Hola", null);
+});
+btnStopStream.addEventListener("click", () => {
+  if (sseAbortController) {
+    sseAbortController.abort();
+    sseAbortController = null;
+  }
+  streaming = false;
+  btnStartStream.disabled = false;
+  btnStopStream.disabled = true;
+  btnRecord.disabled = true;
+});
+
+
+log("Cliente listo. Ajusta thread_id si quieres y presiona 'Iniciar nuevo stream'.");
+</script>
+</body>
+</html>
