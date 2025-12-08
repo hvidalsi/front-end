@@ -59,9 +59,12 @@
         </div>
 
         <!-- TRANSCRIPCION -->
-        <div class="mb-6 p-4 bg-gray-50 border rounded-xl">
-          <p class="font-semibold">📝 Transcripción</p>
-          <div id="transcript" class="text-gray-600 mt-2">—</div>
+        <!-- CHAT -->
+        <div class="mb-6 p-4 bg-gray-50 border rounded-xl flex flex-col h-[350px]">
+          <p class="font-semibold mb-2">� Chat</p>
+          <div id="chatContainer" class="flex-1 overflow-y-auto space-y-4 p-2">
+            <!-- Messages will appear here -->
+          </div>
         </div>
       </div>
 
@@ -103,13 +106,16 @@
     let audioQueue = [];
     let isPlaying = false;
     let threadId = null;
+    let currentAgentText = "";
+    let lastRole = null;
+    let currentBubbleContent = null;
 
 
     /* UI refs */
     const btnRecord = document.getElementById("btnRecord");
     const btnStopRecord = document.getElementById("btnStopRecord");
     const recordStatus = document.getElementById("recordStatus");
-    const transcriptDiv = document.getElementById("transcript");
+    const chatContainer = document.getElementById("chatContainer");
     const logDiv = document.getElementById("log");
     const player = document.getElementById("player");
     const btnStartStream = document.getElementById("btnStartStream");
@@ -278,15 +284,19 @@
           // Mensajes de texto del asistente
           if (type === "TEXT_MESSAGE_CONTENT") {
             const text = evt.delta || evt.content || evt.message || "";
-            // mostrar y reproducir
-            transcriptDiv.textContent = text;
 
+            if (text.startsWith("Transcription:")) {
+              addChatMessage("user", text.replace("Transcription:", "").trim(), false);
+            } else {
+              addChatMessage("agent", text, true);
+            }
           }
 
           // Resultado de tool
           else if (type === "TOOL_CALL_RESULT" || type === "TOOL_RESULT") {
             const text = evt.content || evt.delta || "";
-            transcriptDiv.textContent = text;
+            // Opcional: mostrar tool outputs en el chat o en log
+            log("Tool result: " + text);
           }
 
           // Interrupción: aquí devolvemos el run_id y message_id en value
@@ -354,6 +364,52 @@
 
 
     log("Cliente listo. Ajusta thread_id si quieres y presiona 'Iniciar nuevo stream'.");
+
+    function addChatMessage(role, text, isDelta) {
+      if (!text) return;
+
+      // Si cambió el rol, creamos nueva burbuja
+      if (lastRole !== role) {
+        const row = document.createElement('div');
+        row.className = `flex w-full mt-4 space-x-3 ${role === 'user' ? 'justify-end' : 'justify-start'}`;
+
+        const bubble = document.createElement('div');
+        // Estilos según rol
+        if (role === 'user') {
+          bubble.className = "bg-blue-600 text-white p-3 rounded-l-lg rounded-br-lg shadow-md max-w-xs text-sm";
+        } else {
+          bubble.className = "bg-white border border-gray-200 text-gray-800 p-3 rounded-r-lg rounded-bl-lg shadow-md max-w-xs text-sm";
+        }
+
+        const icon = document.createElement('div');
+        icon.className = "flex-shrink-0 h-8 w-8 rounded-full bg-gray-200 flex items-center justify-center text-lg select-none";
+        icon.innerHTML = role === 'user' ? '👤' : '🤖';
+
+        if (role === 'user') {
+          row.appendChild(bubble);
+          // row.appendChild(icon); // Opcional: icono a la derecha
+        } else {
+          row.appendChild(icon);
+          row.appendChild(bubble);
+        }
+
+        chatContainer.appendChild(row);
+        currentBubbleContent = bubble;
+        lastRole = role;
+      }
+
+      // Actualizar contenido
+      // Convertir saltos de línea a <br>
+      const formattedText = text.replace(/\n/g, '<br>');
+
+      if (isDelta) {
+        currentBubbleContent.innerHTML += formattedText;
+      } else {
+        currentBubbleContent.innerHTML = formattedText;
+      }
+
+      chatContainer.scrollTop = chatContainer.scrollHeight;
+    }
   </script>
 </body>
 
